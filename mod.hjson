@@ -1,12 +1,7 @@
 name: "weather-optimizer"
 displayName: "[cyan]Weather [white]Optimization"
 author: "FFW"
-description:
-  '''
-  [lightgray]RU: [white]Оптимизация погоды: настройка лимита частиц на экране, отрисовка только в зоне камеры и работа на серверах.
-  
-  [lightgray]EN: [white]Optimizes weather by limiting particles on screen, rendering only within camera bounds, and supporting multiplayer servers.
-  '''
-version: "1.2"
+description: "[lightgray]RU: [white]Оптимизирует погодные эффекты для повышения FPS.\n[lightgray]EN: [white]Optimizes weather effects for better FPS."
+version: "1.4"
 minGameVersion: 146
 hidden: true
