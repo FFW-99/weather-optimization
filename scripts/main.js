@@ -1,5 +1,5 @@
 Events.on(ClientLoadEvent, function() {
-    var targetSpacing = 80; // Оптимальный шаг частиц (меньше нагрузка на экран)
+    var targetSpacing = 80;
 
     Vars.content.weathers().each(function(w) {
         if (w instanceof ParticleWeather) {
@@ -11,5 +11,5 @@ Events.on(ClientLoadEvent, function() {
         }
     });
 
-    Log.info("[WeatherOptimizer] Loaded successfully on 160.8!");
+    Log.info("[WeatherOptimizer] Loaded successfully!");
 });
