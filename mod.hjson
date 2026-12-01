@@ -1,6 +1,6 @@
 name: "weather-optimizer"
 displayName: "[cyan]Weather [white]Optimizer"
-author: "ВашНик"
+author: "FFW"
 description: "Optimizes weather effects by reducing particles and fog density to boost FPS."
 version: "1.0"
 minGameVersion: 126
