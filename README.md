@@ -1,6 +1,4 @@
-# 🌧️ Weather Optimization (Mindustry Mod)
-
-![icon](icon.png)
+#![icon](icon.png)Weather Optimization (Mindustry Mod)
 
 **RU:** Клиентский мод для **Mindustry**, который оптимизирует погодные эффекты повышая FPS на слабых устройствах. Работает в одиночной игре и на мультиплеерных серверах.
 
