@@ -1,6 +1,6 @@
 name: "weather-optimizer"
 displayName: "[cyan]Weather [white]Optimization"
-author: "ВашНик"
+author: "FFW"
 description:
   '''
   [lightgray]RU: [white]Оптимизация погоды: настройка лимита частиц на экране, отрисовка только в зоне камеры и работа на серверах.
