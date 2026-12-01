@@ -1,6 +1,12 @@
 name: "weather-optimizer"
-displayName: "[cyan]Weather [white]Optimizer"
-author: "FFW"
-description: "Optimizes weather effects by reducing particles and fog density to boost FPS."
-version: "1.0"
-minGameVersion: 154
+displayName: "[cyan]Weather [white]Optimization"
+author: "ВашНик"
+description:
+  '''
+  [lightgray]RU: [white]Оптимизация погоды: настройка лимита частиц на экране, отрисовка только в зоне камеры и работа на серверах.
+  
+  [lightgray]EN: [white]Optimizes weather by limiting particles on screen, rendering only within camera bounds, and supporting multiplayer servers.
+  '''
+version: "1.2"
+minGameVersion: 146
+hidden: true
