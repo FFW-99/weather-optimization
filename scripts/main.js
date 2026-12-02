@@ -1,18 +1,22 @@
 // ============================================================
-//  Weather Optimization  v2.2
-//  - Погода привязана к миру плитками: зум больше не ускоряет частицы.
-//  - Автокачество: частиц столько, сколько тянет устройство (цель 60 FPS).
+//  Weather Optimization  v2.3
+//  - Погода привязана к миру плитками: зум не ускоряет частицы.
+//  - Автокачество по FPS (цель 60) с прогревом после входа в мир
+//    и быстрым возвратом частиц, когда FPS в норме.
 //  Сверено с исходниками Mindustry: Weather, RainWeather, ParticleWeather, Renderer.
 // ============================================================
-var VERSION = "2.2";
+var VERSION = "2.3";
 
 // ---- Настройки ----
 var TARGET_FPS = 60;      // к чему стремимся
 var TOLERANCE = 4;        // если FPS ниже (TARGET_FPS - TOLERANCE), убираем частицы
 var QMIN = 0.08;          // минимальное качество (доля от ванили)
 var CHECK_EVERY = 0.6;    // как часто проверять FPS, сек
-var RECOVER_AFTER = 8;    // через сколько сек стабильного FPS вернуть часть частиц
-var RECOVER_STEP = 0.03;  // на сколько возвращать качество
+var SETTLE = 1.2;         // пауза после смены качества, пока FPS усредняется, сек
+var WARMUP = 6;           // прогрев после входа в мир: FPS не оцениваем, сек
+var RECOVER_AFTER = 2;    // сколько сек стабильного FPS нужно, чтобы вернуть частицы
+var CEIL_MIN = 0.35;      // потолок качества не опускается ниже этого значения
+var CEIL_RETEST = 16;     // раз в сколько сек пробуем поднять потолок
 var MAX_ITER = 6000;      // жёсткий предел проверок частиц за кадр
 var SHOW_STATUS = true;   // всплывашка с качеством и FPS (для тестов, потом поставь false)
 
@@ -38,16 +42,29 @@ var failed = false;
 var ctlFailed = false;
 
 // ---- Состояние автокачества ----
-var Q = 1.0;              // 1 = плотность как в ванили
+var Q = 1.0;              // текущее качество, 1 = плотность как в ванили
+var Qmax = 1.0;           // потолок: выше него FPS проседал
 var dtAvg = 1 / 60;       // сглаженное время кадра, сек
 var acc = 0;
-var stable = 0;
+var stable = 0;           // сек подряд с нормальным FPS
+var cooldown = 0;         // пауза после смены качества
+var grace = WARMUP;       // прогрев после входа в мир
+var atCeil = 0;           // сек на потолке (для его повторной проверки)
 var lastShownQ = 1.0;
 var lastToast = 0;
 
 function mod(v, m) {
     return ((v % m) + m) % m;
 }
+
+// При входе в мир FPS временно проседает из-за загрузки: не считаем это виной погоды
+Events.on(WorldLoadEvent, function() {
+    grace = WARMUP;
+    dtAvg = 1 / TARGET_FPS;
+    acc = 0;
+    stable = 0;
+    cooldown = 0;
+});
 
 Events.on(ClientLoadEvent, function() {
     var list = Vars.content.getBy(ContentType.weather);
@@ -189,27 +206,51 @@ function drawAll(r) {
     return drew;
 }
 
-// Автокачество: быстро убираем частицы при просадке FPS, медленно возвращаем при стабильных
+// Автокачество: быстро убираем частицы при просадке FPS, быстро возвращаем до потолка при норме.
+// Потолок запоминает уровень, на котором FPS проседал, и раз в CEIL_RETEST сек осторожно растёт.
 function controller() {
     var dt = Core.graphics.getDeltaTime();
     if (dt > 0.25) return;  // игнорируем долгие паузы (загрузка, свёрнутая игра)
 
+    // Прогрев после входа в мир: FPS не оцениваем
+    if (grace > 0) {
+        grace -= dt;
+        dtAvg = 1 / TARGET_FPS;
+        return;
+    }
+
     dtAvg += (dt - dtAvg) * 0.05;
     acc += dt;
+    if (cooldown > 0) cooldown -= dt;
     if (acc < CHECK_EVERY) return;
+    var elapsed = acc;
     acc = 0;
+    if (cooldown > 0) return;
 
     var fps = 1 / dtAvg;
 
     if (fps < TARGET_FPS - TOLERANCE) {
         stable = 0;
+        atCeil = 0;
+        // Выше текущего уровня FPS проседал, ставим потолок чуть ниже
+        Qmax = Math.max(CEIL_MIN, Math.min(Qmax, Q * 0.95));
         var kk = fps < TARGET_FPS * 0.6 ? 0.75 : 0.9;
         Q = Math.max(QMIN, Q * kk);
+        cooldown = SETTLE;
     } else {
-        stable += CHECK_EVERY;
-        if (stable >= RECOVER_AFTER && Q < 1) {
-            Q = Math.min(1, Q + RECOVER_STEP);
+        stable += elapsed;
+        if (stable >= RECOVER_AFTER) {
             stable = 0;
+            if (Q < Qmax) {
+                Q = Math.min(Qmax, Q * 1.25 + 0.02);
+                cooldown = SETTLE;
+            } else if (Qmax < 1) {
+                atCeil += RECOVER_AFTER;
+                if (atCeil >= CEIL_RETEST) {
+                    Qmax = Math.min(1, Qmax + 0.05);
+                    atCeil = 0;
+                }
+            }
         }
     }
 
