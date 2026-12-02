@@ -1,30 +1,49 @@
 // ============================================================
-//  Weather Optimization  v2.1
-//  Заменяет тяжёлый родной рендер погоды лёгким.
-//  Проверено по исходникам Mindustry: Weather.java, RainWeather.java,
-//  ParticleWeather.java, Weathers.java, Renderer.java.
+//  Weather Optimization  v2.2
+//  - Погода привязана к миру плитками: зум больше не ускоряет частицы.
+//  - Автокачество: частиц столько, сколько тянет устройство (цель 60 FPS).
+//  Сверено с исходниками Mindustry: Weather, RainWeather, ParticleWeather, Renderer.
 // ============================================================
-var VERSION = "2.1";
+var VERSION = "2.2";
 
 // ---- Настройки ----
-var QUALITY = 0.6;    // 1 = как в оригинале, меньше = быстрее
-var MAX_COUNT = 160;  // максимум частиц на одну погоду (не больше TABLE)
-var TABLE = 400;      // размер таблицы случайных чисел
-var OFF = 1e9;        // "плотность", при которой родной рендер рисует 0 частиц
+var TARGET_FPS = 60;      // к чему стремимся
+var TOLERANCE = 4;        // если FPS ниже (TARGET_FPS - TOLERANCE), убираем частицы
+var QMIN = 0.08;          // минимальное качество (доля от ванили)
+var CHECK_EVERY = 0.6;    // как часто проверять FPS, сек
+var RECOVER_AFTER = 8;    // через сколько сек стабильного FPS вернуть часть частиц
+var RECOVER_STEP = 0.03;  // на сколько возвращать качество
+var MAX_ITER = 6000;      // жёсткий предел проверок частиц за кадр
+var SHOW_STATUS = true;   // всплывашка с качеством и FPS (для тестов, потом поставь false)
+
+var TILE = 512;           // размер плитки мира в юнитах
+var TABLE = 400;          // размер таблицы случайных чисел
+var OFF = 1e9;            // "плотность", при которой родной рендер рисует 0 частиц
 
 // ---- Таблица случайных чисел (создаётся один раз) ----
-var sx = [], sy = [], k1 = [], k2 = [], sz = [], al = [];
+var sx = [], sy = [], k1 = [], k2 = [], sz = [], al = [], lx = [], ly = [];
 for (var q = 0; q < TABLE; q++) {
-    sx.push(Math.random() * 10000);
-    sy.push(Math.random() * 10000);
+    sx.push(Math.random() * TILE);
+    sy.push(Math.random() * TILE);
     k1.push(0.5 + Math.random() * 0.5);
     k2.push(0.5 + Math.random() * 0.5);
     sz.push(Math.random());
     al.push(Math.random());
+    lx.push(0);
+    ly.push(0);
 }
 
 var items = [];
 var failed = false;
+var ctlFailed = false;
+
+// ---- Состояние автокачества ----
+var Q = 1.0;              // 1 = плотность как в ванили
+var dtAvg = 1 / 60;       // сглаженное время кадра, сек
+var acc = 0;
+var stable = 0;
+var lastShownQ = 1.0;
+var lastToast = 0;
 
 function mod(v, m) {
     return ((v % m) + m) % m;
@@ -34,9 +53,9 @@ Events.on(ClientLoadEvent, function() {
     var list = Vars.content.getBy(ContentType.weather);
 
     list.each(function(w) {
-        // Дождь: RainWeather (поля splashTimeScale, stroke). Это НЕ ParticleWeather.
+        // Дождь: RainWeather (есть splashTimeScale). Это НЕ ParticleWeather.
         var rain = w.splashTimeScale !== undefined;
-        // Снег, песчаная и споровая бури и т.п.: ParticleWeather с включёнными частицами.
+        // Снег, бури и т.п.: ParticleWeather с частицами.
         // Туман (drawParticles = false) не трогаем: он рисуется шумом, это дёшево.
         var particle = !rain && w.particleRegion !== undefined && w.drawParticles === true;
 
@@ -69,8 +88,7 @@ Events.on(ClientLoadEvent, function() {
 
         items.push(item);
 
-        // Отключаем родной рендер: при такой плотности в drawRain, drawSplashes
-        // и drawParticles total = (int)(area / density * intensity) = 0.
+        // Глушим родной рендер: при такой плотности total = (int)(area / density * intensity) = 0
         w.density = OFF;
     });
 
@@ -79,14 +97,13 @@ Events.on(ClientLoadEvent, function() {
 
 function drawAll(r) {
     var cam = Core.camera;
-    var pad = 24;
-    var W = cam.width + pad * 2;
-    var H = cam.height + pad * 2;
-    var left = cam.position.x - W / 2;
-    var bottom = cam.position.y - H / 2;
-    var area = W * H;
+    var left = cam.position.x - cam.width / 2;
+    var right = left + cam.width;
+    var bottom = cam.position.y - cam.height / 2;
+    var top = bottom + cam.height;
     var t = Time.time;
     var wa = r.weatherAlpha;
+    var drew = false;
 
     Draw.z(Layer.weather);
 
@@ -99,47 +116,111 @@ function drawAll(r) {
         var op = state.opacity;
         if (op <= 0.01) continue;
 
-        // Считаем по видимой области камеры, а не по максимальному отдалению, как в оригинале
-        var n = Math.min(MAX_COUNT, Math.ceil(area / item.density * inten * QUALITY));
+        var m = item.smax;  // запас на размер частицы
+        var tx0 = Math.floor((left - m) / TILE);
+        var tx1 = Math.floor((right + m) / TILE);
+        var ty0 = Math.floor((bottom - m) / TILE);
+        var ty1 = Math.floor((top + m) / TILE);
+        var tiles = (tx1 - tx0 + 1) * (ty1 - ty0 + 1);
+
+        // Частиц на одну плитку: как в ванили (по плотности), умноженное на качество Q
+        var n = Math.ceil(TILE * TILE / item.density * inten * Q);
+        n = Math.min(n, TABLE, Math.floor(MAX_ITER / tiles));
         if (n <= 0) continue;
+        drew = true;
+
+        // Скорость: у дождя и обычных частиц своя, у бурь берётся из ветра
+        var wx, wy;
+        if (item.rain) {
+            wx = item.xs;
+            wy = -item.ys;
+        } else if (item.wind) {
+            var sp = item.baseSpeed * inten;
+            wx = state.windVector.x * sp;
+            wy = state.windVector.y * sp;
+        } else {
+            wx = item.xs;
+            wy = item.ys;
+        }
+
+        // Положение внутри плитки считаем один раз, дальше копируем на все плитки
+        for (var i = 0; i < n; i++) {
+            lx[i] = mod(sx[i] + t * wx * k2[i], TILE);
+            ly[i] = mod(sy[i] + t * wy * k1[i], TILE);
+        }
 
         var c = item.color;
         var span = item.smax - item.smin;
+        var reg = null;
+        var a = 0;
 
         if (item.rain) {
-            var a = op * wa * item.opm;
+            a = op * wa * item.opm;
             Lines.stroke(item.stroke);
-            for (var i = 0; i < n; i++) {
-                var x = left + mod(sx[i] + t * item.xs * k2[i], W);
-                var y = bottom + mod(sy[i] - t * item.ys * k1[i], H);
-                Draw.color(c.r, c.g, c.b, a * al[i]);
-                Lines.lineAngle(x, y, item.ang[i], (item.smin + sz[i] * span) / 2);
-            }
         } else {
-            var reg = item.weather.region;
+            reg = item.weather.region;
             if (reg == null) continue;
+        }
 
-            var wx, wy;
-            if (item.wind) {
-                var sp = item.baseSpeed * inten;
-                wx = state.windVector.x * sp;
-                wy = state.windVector.y * sp;
-            } else {
-                wx = item.xs;
-                wy = item.ys;
-            }
+        for (var iy = ty0; iy <= ty1; iy++) {
+            var oy = iy * TILE;
+            for (var ix = tx0; ix <= tx1; ix++) {
+                var ox = ix * TILE;
+                for (var j = 0; j < n; j++) {
+                    var x = ox + lx[j];
+                    if (x < left - m || x > right + m) continue;
+                    var y = oy + ly[j];
+                    if (y < bottom - m || y > top + m) continue;
 
-            for (var j = 0; j < n; j++) {
-                var px = left + mod(sx[j] + t * wx * k2[j], W);
-                var py = bottom + mod(sy[j] + t * wy * k1[j], H);
-                var s = item.smin + sz[j] * span;
-                Draw.color(c.r, c.g, c.b, (item.amin + al[j] * (item.amax - item.amin)) * op);
-                Draw.rect(reg, px, py, s, s);
+                    if (item.rain) {
+                        Draw.color(c.r, c.g, c.b, a * al[j]);
+                        Lines.lineAngle(x, y, item.ang[j], (item.smin + sz[j] * span) / 2);
+                    } else {
+                        var s = item.smin + sz[j] * span;
+                        Draw.color(c.r, c.g, c.b, (item.amin + al[j] * (item.amax - item.amin)) * op);
+                        Draw.rect(reg, x, y, s, s);
+                    }
+                }
             }
         }
     }
 
     Draw.reset();
+    return drew;
+}
+
+// Автокачество: быстро убираем частицы при просадке FPS, медленно возвращаем при стабильных
+function controller() {
+    var dt = Core.graphics.getDeltaTime();
+    if (dt > 0.25) return;  // игнорируем долгие паузы (загрузка, свёрнутая игра)
+
+    dtAvg += (dt - dtAvg) * 0.05;
+    acc += dt;
+    if (acc < CHECK_EVERY) return;
+    acc = 0;
+
+    var fps = 1 / dtAvg;
+
+    if (fps < TARGET_FPS - TOLERANCE) {
+        stable = 0;
+        var kk = fps < TARGET_FPS * 0.6 ? 0.75 : 0.9;
+        Q = Math.max(QMIN, Q * kk);
+    } else {
+        stable += CHECK_EVERY;
+        if (stable >= RECOVER_AFTER && Q < 1) {
+            Q = Math.min(1, Q + RECOVER_STEP);
+            stable = 0;
+        }
+    }
+
+    if (SHOW_STATUS && Math.abs(Q - lastShownQ) >= 0.1) {
+        var now = Time.millis();
+        if (now - lastToast > 2500) {
+            lastToast = now;
+            lastShownQ = Q;
+            Vars.ui.hudfrag.showToast("Weather " + Math.round(Q * 100) + "% | FPS " + Math.round(fps));
+        }
+    }
 }
 
 Events.run(Trigger.draw, function() {
@@ -150,10 +231,22 @@ Events.run(Trigger.draw, function() {
     if (!r.drawWeather || r.weatherAlpha <= 0.0001) return;
     if (!Core.settings.getBool("showweather", true)) return;
 
+    var drew = false;
     try {
-        drawAll(r);
+        drew = drawAll(r);
     } catch (e) {
         failed = true;
         Log.err("[weather-optimizer] v" + VERSION + " error: " + e);
+        return;
+    }
+
+    // Ошибка в автокачестве не должна отключать саму погоду
+    if (drew && !ctlFailed) {
+        try {
+            controller();
+        } catch (e2) {
+            ctlFailed = true;
+            Log.err("[weather-optimizer] v" + VERSION + " controller error: " + e2);
+        }
     }
 });
