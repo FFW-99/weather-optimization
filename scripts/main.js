@@ -1,11 +1,12 @@
 // ============================================================
-//  Weather Optimization  v2.3
+//  Weather Optimization  v2.4
 //  - Погода привязана к миру плитками: зум не ускоряет частицы.
-//  - Автокачество по FPS (цель 60) с прогревом после входа в мир
-//    и быстрым возвратом частиц, когда FPS в норме.
+//  - Автокачество по FPS (цель 60) с прогревом после входа в мир.
+//  - Брызги от падения капель, как в ванили (на земле и на воде).
+//  - Постоянный индикатор вверху экрана.
 //  Сверено с исходниками Mindustry: Weather, RainWeather, ParticleWeather, Renderer.
 // ============================================================
-var VERSION = "2.3";
+var VERSION = "2.4";
 
 // ---- Настройки ----
 var TARGET_FPS = 60;      // к чему стремимся
@@ -18,14 +19,17 @@ var RECOVER_AFTER = 2;    // сколько сек стабильного FPS н
 var CEIL_MIN = 0.35;      // потолок качества не опускается ниже этого значения
 var CEIL_RETEST = 16;     // раз в сколько сек пробуем поднять потолок
 var MAX_ITER = 6000;      // жёсткий предел проверок частиц за кадр
-var SHOW_STATUS = true;   // всплывашка с качеством и FPS (для тестов, потом поставь false)
+var SPLASH = true;        // брызги от капель
+var SPLASH_LOOKUPS = 150; // максимум проверок пола под брызгами за кадр
+var SHOW_STATUS = true;   // индикатор вверху экрана (для тестов, потом поставь false)
 
 var TILE = 512;           // размер плитки мира в юнитах
 var TABLE = 400;          // размер таблицы случайных чисел
 var OFF = 1e9;            // "плотность", при которой родной рендер рисует 0 частиц
 
-// ---- Таблица случайных чисел (создаётся один раз) ----
+// ---- Таблицы случайных чисел (создаются один раз) ----
 var sx = [], sy = [], k1 = [], k2 = [], sz = [], al = [], lx = [], ly = [];
+var px = [], py = [], ph = [], sxl = [], syl = [], lf = [];
 for (var q = 0; q < TABLE; q++) {
     sx.push(Math.random() * TILE);
     sy.push(Math.random() * TILE);
@@ -35,6 +39,12 @@ for (var q = 0; q < TABLE; q++) {
     al.push(Math.random());
     lx.push(0);
     ly.push(0);
+    px.push(Math.random() * TILE);
+    py.push(Math.random() * TILE);
+    ph.push(Math.random());
+    sxl.push(0);
+    syl.push(0);
+    lf.push(0);
 }
 
 var items = [];
@@ -50,8 +60,10 @@ var stable = 0;           // сек подряд с нормальным FPS
 var cooldown = 0;         // пауза после смены качества
 var grace = WARMUP;       // прогрев после входа в мир
 var atCeil = 0;           // сек на потолке (для его повторной проверки)
-var lastShownQ = 1.0;
-var lastToast = 0;
+
+// ---- Для индикатора ----
+var seenAt = 0;           // когда в последний раз рисовалась погода
+var drawnCount = 0;       // сколько частиц нарисовано в последнем кадре
 
 function mod(v, m) {
     return ((v % m) + m) % m;
@@ -65,6 +77,28 @@ Events.on(WorldLoadEvent, function() {
     stable = 0;
     cooldown = 0;
 });
+
+function statusText() {
+    var state;
+    if (Time.millis() - seenAt > 1500) state = "no weather";
+    else if (grace > 0) state = "warmup";
+    else state = drawnCount + " particles";
+    return "Weather v" + VERSION + " | " + Math.round(Q * 100) + "% | " + state + " | FPS " + Core.graphics.getFramesPerSecond();
+}
+
+function buildHud() {
+    try {
+        Vars.ui.hudGroup.fill(function(t) {
+            t.touchable = Packages.arc.scene.event.Touchable.disabled;
+            t.top().marginTop(70);
+            t.label(function() {
+                return statusText();
+            });
+        });
+    } catch (e) {
+        Log.err("[weather-optimizer] v" + VERSION + " indicator error: " + e);
+    }
+}
 
 Events.on(ClientLoadEvent, function() {
     var list = Vars.content.getBy(ContentType.weather);
@@ -92,6 +126,8 @@ Events.on(ClientLoadEvent, function() {
 
         if (rain) {
             item.stroke = w.stroke;
+            item.liquid = w.liquid;
+            item.splashScale = w.splashTimeScale;
             item.ang = [];
             for (var i = 0; i < TABLE; i++) {
                 item.ang.push(Angles.angle(item.xs * k2[i], -item.ys * k1[i]));
@@ -110,7 +146,85 @@ Events.on(ClientLoadEvent, function() {
     });
 
     Log.info("[weather-optimizer] v" + VERSION + " loaded, weathers replaced: " + items.length);
+
+    if (SHOW_STATUS) buildHud();
 });
+
+// Брызги: как drawSplashes в ванили. Живут splashTimeScale тиков, потом прыгают на новое место.
+// На воде рисуется спрайт всплеска, на твёрдой земле две короткие чёрточки.
+function drawSplashes(item, inten, op, left, right, bottom, top) {
+    var m = 8;
+    var tx0 = Math.floor((left - m) / TILE);
+    var tx1 = Math.floor((right + m) / TILE);
+    var ty0 = Math.floor((bottom - m) / TILE);
+    var ty1 = Math.floor((top + m) / TILE);
+    var tiles = (tx1 - tx0 + 1) * (ty1 - ty0 + 1);
+
+    // В ванили брызг вдвое меньше, чем капель
+    var ns = Math.ceil(TILE * TILE / item.density * inten * 0.5 * Q);
+    ns = Math.min(ns, TABLE, Math.floor(MAX_ITER / tiles));
+    if (ns <= 0) return;
+
+    var ts = Time.time / item.splashScale;
+    for (var i = 0; i < ns; i++) {
+        var tt = ts + ph[i];
+        var cyc = Math.floor(tt);
+        lf[i] = tt - cyc;
+        sxl[i] = mod(px[i] + cyc * 953, TILE);
+        syl[i] = mod(py[i] - cyc * 453, TILE);
+    }
+
+    var c = item.color;
+    var liquid = item.liquid;
+    var regs = item.weather.splashes;
+    var nreg = regs.length;
+    var lookups = SPLASH_LOOKUPS;
+
+    Draw.z(Layer.debris);
+    Lines.stroke(item.stroke);
+
+    for (var iy = ty0; iy <= ty1; iy++) {
+        var oy = iy * TILE;
+        for (var ix = tx0; ix <= tx1; ix++) {
+            var ox = ix * TILE;
+            for (var j = 0; j < ns; j++) {
+                var x = ox + sxl[j];
+                if (x < left - m || x > right + m) continue;
+                var y = oy + syl[j];
+                if (y < bottom - m || y > top + m) continue;
+
+                if (lookups <= 0) {
+                    Draw.z(Layer.weather);
+                    return;
+                }
+                lookups--;
+
+                var tile = Vars.world.tileWorld(x, y);
+                if (tile == null) continue;
+
+                var floor = tile.floor();
+                var life = lf[j];
+
+                if (floor.liquidDrop == liquid) {
+                    // Вода: спрайт всплеска нужного кадра
+                    Draw.color(Tmp.c1.set(floor.mapColor).mul(1.5).a(op));
+                    Draw.rect(regs[Math.floor(life * (nreg - 1))], x, y);
+                    drawnCount++;
+                } else if (floor.liquidDrop == null && !floor.solid) {
+                    // Земля: две расходящиеся чёрточки
+                    Draw.color(c.r, c.g, c.b, (1 - Math.abs(life - 0.5) * 2) * op);
+                    var sp = 0.7071 * (1 + 5 * life);
+                    var ln = 3 * (1 - life);
+                    Lines.lineAngle(x + sp, y + sp, 45, ln);
+                    Lines.lineAngle(x - sp, y + sp, 135, ln);
+                    drawnCount++;
+                }
+            }
+        }
+    }
+
+    Draw.z(Layer.weather);
+}
 
 function drawAll(r) {
     var cam = Core.camera;
@@ -122,6 +236,7 @@ function drawAll(r) {
     var wa = r.weatherAlpha;
     var drew = false;
 
+    drawnCount = 0;
     Draw.z(Layer.weather);
 
     for (var k = 0; k < items.length; k++) {
@@ -197,8 +312,13 @@ function drawAll(r) {
                         Draw.color(c.r, c.g, c.b, (item.amin + al[j] * (item.amax - item.amin)) * op);
                         Draw.rect(reg, x, y, s, s);
                     }
+                    drawnCount++;
                 }
             }
+        }
+
+        if (item.rain && SPLASH) {
+            drawSplashes(item, inten, op, left, right, bottom, top);
         }
     }
 
@@ -253,15 +373,6 @@ function controller() {
             }
         }
     }
-
-    if (SHOW_STATUS && Math.abs(Q - lastShownQ) >= 0.1) {
-        var now = Time.millis();
-        if (now - lastToast > 2500) {
-            lastToast = now;
-            lastShownQ = Q;
-            Vars.ui.hudfrag.showToast("Weather " + Math.round(Q * 100) + "% | FPS " + Math.round(fps));
-        }
-    }
 }
 
 Events.run(Trigger.draw, function() {
@@ -280,6 +391,8 @@ Events.run(Trigger.draw, function() {
         Log.err("[weather-optimizer] v" + VERSION + " error: " + e);
         return;
     }
+
+    if (drew) seenAt = Time.millis();
 
     // Ошибка в автокачестве не должна отключать саму погоду
     if (drew && !ctlFailed) {
