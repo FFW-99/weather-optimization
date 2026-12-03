@@ -1,37 +1,22 @@
 // ============================================================
-//  Weather Optimization  v2.6
-//  Логика:
-//   - Старт: родная погода игры (как в ванили).
-//   - Раз в 5 секунд мерим средний FPS.
-//   - FPS ниже 47: включаем нашу лёгкую погоду и понижаем её качество.
-//   - FPS 47 и выше: повышаем качество нашей погоды до максимума.
-//   - На максимуме нашу погоду убираем и возвращаем родную (ваниль).
-//  Плюс: частицы привязаны к миру (зум их не ускоряет), брызги как в ванили,
-//  при ошибке мод возвращает родную погоду и пишет текст ошибки.
-//  Сверено с исходниками Mindustry: Weather, RainWeather, ParticleWeather, Renderer.
+//  Weather Optimization  v2.7
+//  Погода рисуется по тем же формулам, что в ванили (Weather.java):
+//  дождь, брызги, снег и бури с покачиванием, вращением и ветром.
+//  Оптимизация: считаем только то, что попадает в экран, и привязываем
+//  частицы к миру плитками (зум их не ускоряет). Родной рендер глушится.
+//  Сверено с исходниками Mindustry: Weather, RainWeather, ParticleWeather,
+//  Weathers, Renderer.
 // ============================================================
-var VERSION = "2.6";
+var VERSION = "2.7";
 
 // ---- Настройки ----
-var MIN_FPS = 47;         // ниже: понижаем качество, выше или равно: повышаем
-var CHECK_EVERY = 5;      // как часто принимаем решение, сек
-var WARMUP = 6;           // прогрев после входа в мир: FPS не оцениваем, сек
-var QMIN = 0.08;          // минимальное качество нашей погоды (доля от ванили)
-var DOWN = 0.8;           // во сколько раз понижаем качество за один шаг
-var UP = 0.08;            // на сколько повышаем качество за один шаг
-var RETRY_START = 60;     // через сколько сек пробуем вернуть ваниль после неудачи
-var RETRY_MAX = 600;      // максимум ожидания между пробами ванили, сек
-var MAX_ITER = 6000;      // жёсткий предел проверок частиц за кадр
 var SPLASH = true;        // брызги от капель
-var SPLASH_LOOKUPS = 150; // максимум проверок пола под брызгами за кадр
-var SHOW_STATUS = true;   // всплывашка раз в 5 сек (для тестов, потом поставь false)
+var SPLASH_LOOKUPS = 300; // максимум проверок пола под брызгами за кадр
+var MAX_ITER = 8000;      // предел проверок частиц за кадр (срабатывает только при очень сильном отдалении)
 
 var TILE = 512;           // размер плитки мира в юнитах
 var TABLE = 400;          // размер таблицы случайных чисел
 var OFF = 1e9;            // "плотность", при которой родной рендер рисует 0 частиц
-
-var MODE_VANILLA = 0;     // работает родная погода игры
-var MODE_MOD = 1;         // работает наша лёгкая погода
 
 // ---- Таблицы случайных чисел (создаются один раз) ----
 var sx = [], sy = [], k1 = [], k2 = [], sz = [], al = [], lx = [], ly = [];
@@ -39,8 +24,8 @@ var px = [], py = [], ph = [], sxl = [], syl = [], lf = [];
 for (var q = 0; q < TABLE; q++) {
     sx.push(Math.random() * TILE);
     sy.push(Math.random() * TILE);
-    k1.push(0.5 + Math.random() * 0.5);
-    k2.push(0.5 + Math.random() * 0.5);
+    k1.push(0.5 + Math.random() * 0.5);   // scl в ванили: rand(0.5, 1)
+    k2.push(0.5 + Math.random() * 0.5);   // scl2 в ванили: rand(0.5, 1)
     sz.push(Math.random());
     al.push(Math.random());
     lx.push(0);
@@ -55,20 +40,7 @@ for (var q = 0; q < TABLE; q++) {
 
 var items = [];
 var failed = false;
-var ctlFailed = false;
 var splashFailed = false;
-var lastError = "";
-
-// ---- Состояние ----
-var mode = MODE_VANILLA;
-var Q = 1.0;                  // качество нашей погоды, 1 = плотность как в ванили
-var grace = WARMUP;           // прогрев после входа в мир
-var winT = 0;                 // время текущего окна измерения FPS, сек
-var winF = 0;                 // кадров в текущем окне
-var retryWait = RETRY_START;  // сколько ждать до следующей пробы ванили
-var blockedUntil = 0;         // до какого момента (сек) ваниль не пробуем
-var triedVanilla = false;     // только что вернули ваниль и ждём, потянет ли она
-var drawnCount = 0;           // сколько частиц нарисовано в последнем кадре
 
 function mod(v, m) {
     return ((v % m) + m) % m;
@@ -78,40 +50,23 @@ function shortErr(e) {
     return String(e).substring(0, 90);
 }
 
-// Переключение: в режиме MOD родной рендер глушится (total = (int)(area / density * intensity) = 0),
-// в режиме VANILLA возвращается исходная плотность
-function setMode(m) {
-    mode = m;
-    for (var i = 0; i < items.length; i++) {
-        items[i].weather.density = (m == MODE_MOD) ? OFF : items[i].density;
-    }
-}
-
-// Любая ошибка отрисовки: возвращаем родную погоду игры, чтобы погода не пропадала совсем
+// Ошибка отрисовки: останавливаем нашу погоду и показываем текст ошибки.
+// Родную погоду не возвращаем: на телефоне она даёт около 4 FPS.
 function fail(where, e) {
     failed = true;
-    lastError = where + ": " + shortErr(e);
-    Log.err("[weather-optimizer] v" + VERSION + " " + lastError);
-    setMode(MODE_VANILLA);
-
+    var msg = where + ": " + shortErr(e);
+    Log.err("[weather-optimizer] v" + VERSION + " " + msg);
     try {
-        Vars.ui.showInfoToast("Weather mod error, vanilla weather restored: " + lastError, 8);
+        Vars.ui.showInfoToast("Weather mod v" + VERSION + " error, weather off: " + msg, 8);
     } catch (x) {}
 }
 
-// Поля Java-объектов в Rhino бывают обёрнуты: приводим к обычным числам явно
+// Поля Java-объектов в Rhino бывают обёрнуты: приводим к обычным значениям явно
 function windOf(state) {
     var wv = state.windVector;
     if (typeof wv === "function") wv = state.windVector();
     return wv;
 }
-
-// При входе в мир FPS временно проседает из-за загрузки: не считаем это виной погоды
-Events.on(WorldLoadEvent, function() {
-    grace = WARMUP;
-    winT = 0;
-    winF = 0;
-});
 
 Events.on(ClientLoadEvent, function() {
     var list = Vars.content.getBy(ContentType.weather);
@@ -143,6 +98,7 @@ Events.on(ClientLoadEvent, function() {
             item.splashScale = w.splashTimeScale;
             item.ang = [];
             for (var i = 0; i < TABLE; i++) {
+                // Как в drawRain: Angles.angle(xspeed * scl2, -yspeed * scl)
                 item.ang.push(Angles.angle(item.xs * k2[i], -item.ys * k1[i]));
             }
         } else {
@@ -150,17 +106,28 @@ Events.on(ClientLoadEvent, function() {
             item.amax = w.maxAlpha;
             item.wind = w.useWindVector;
             item.baseSpeed = w.baseSpeed;
+            // Покачивание и вращение, как в drawParticles
+            item.sscl = [];
+            item.smag = [];
+            item.rot = [];
+            for (var j = 0; j < TABLE; j++) {
+                item.sscl.push(w.sinSclMin + Math.random() * (w.sinSclMax - w.sinSclMin));
+                item.smag.push(w.sinMagMin + Math.random() * (w.sinMagMax - w.sinMagMin));
+                item.rot.push(w.randomParticleRotation ? Math.random() * 360 : 0);
+            }
         }
 
         items.push(item);
-        // Плотность не трогаем: старт в режиме ваниль
+
+        // Глушим родной рендер: при такой плотности total = (int)(area / density * intensity) = 0
+        w.density = OFF;
     });
 
-    Log.info("[weather-optimizer] v" + VERSION + " loaded, weathers managed: " + items.length + ", mode: vanilla");
+    Log.info("[weather-optimizer] v" + VERSION + " loaded, weathers replaced: " + items.length);
 });
 
-// Брызги: как drawSplashes в ванили. Живут splashTimeScale тиков, потом прыгают на новое место.
-// На воде рисуется спрайт всплеска, на твёрдой земле две короткие чёрточки.
+// Брызги, как drawSplashes в ванили. Живут splashTimeScale тиков, потом прыгают на новое место.
+// На воде рисуется спрайт всплеска, на твёрдой земле две расходящиеся чёрточки.
 function drawSplashes(item, inten, op, left, right, bottom, top) {
     var m = 8;
     var tx0 = Math.floor((left - m) / TILE);
@@ -170,7 +137,7 @@ function drawSplashes(item, inten, op, left, right, bottom, top) {
     var tiles = (tx1 - tx0 + 1) * (ty1 - ty0 + 1);
 
     // В ванили брызг вдвое меньше, чем капель
-    var ns = Math.ceil(TILE * TILE / item.density * inten * 0.5 * Q);
+    var ns = Math.ceil(TILE * TILE / item.density * inten * 0.5);
     ns = Math.min(ns, TABLE, Math.floor(MAX_ITER / tiles));
     if (ns <= 0) return;
 
@@ -218,7 +185,6 @@ function drawSplashes(item, inten, op, left, right, bottom, top) {
                     // Вода: спрайт всплеска нужного кадра
                     Draw.color(Tmp.c1.set(floor.mapColor).mul(1.5).a(op));
                     Draw.rect(regs[Math.floor(life * (nreg - 1))], x, y);
-                    drawnCount++;
                 } else if (floor.liquidDrop == null && !floor.solid) {
                     // Земля: две расходящиеся чёрточки
                     Draw.color(c.r, c.g, c.b, (1 - Math.abs(life - 0.5) * 2) * op);
@@ -226,7 +192,6 @@ function drawSplashes(item, inten, op, left, right, bottom, top) {
                     var ln = 3 * (1 - life);
                     Lines.lineAngle(x + sp, y + sp, 45, ln);
                     Lines.lineAngle(x - sp, y + sp, 135, ln);
-                    drawnCount++;
                 }
             }
         }
@@ -244,7 +209,6 @@ function drawAll(r) {
     var t = Time.time;
     var wa = Number(r.weatherAlpha);
 
-    drawnCount = 0;
     Draw.z(Layer.weather);
 
     for (var k = 0; k < items.length; k++) {
@@ -263,8 +227,8 @@ function drawAll(r) {
         var ty1 = Math.floor((top + m) / TILE);
         var tiles = (tx1 - tx0 + 1) * (ty1 - ty0 + 1);
 
-        // Частиц на одну плитку: как в ванили (по плотности), умноженное на качество Q
-        var n = Math.ceil(TILE * TILE / item.density * inten * Q);
+        // Столько же частиц на единицу площади, сколько в ванили: area / density * intensity
+        var n = Math.ceil(TILE * TILE / item.density * inten);
         n = Math.min(n, TABLE, Math.floor(MAX_ITER / tiles));
         if (n <= 0) continue;
 
@@ -284,9 +248,18 @@ function drawAll(r) {
         }
 
         // Положение внутри плитки считаем один раз, дальше копируем на все плитки
-        for (var i = 0; i < n; i++) {
-            lx[i] = mod(sx[i] + t * wx * k2[i], TILE);
-            ly[i] = mod(sy[i] + t * wy * k1[i], TILE);
+        if (item.rain) {
+            for (var i = 0; i < n; i++) {
+                lx[i] = mod(sx[i] + t * wx * k2[i], TILE);
+                ly[i] = mod(sy[i] + t * wy * k1[i], TILE);
+            }
+        } else {
+            for (var i2 = 0; i2 < n; i2++) {
+                var yy = sy[i2] + t * wy * k1[i2];
+                // Как в ванили: x += Mathf.sin(y, scl, mag) до заворачивания
+                lx[i2] = mod(sx[i2] + t * wx * k2[i2] + Math.sin(yy / item.sscl[i2]) * item.smag[i2], TILE);
+                ly[i2] = mod(yy, TILE);
+            }
         }
 
         var c = item.color;
@@ -318,9 +291,8 @@ function drawAll(r) {
                     } else {
                         var s = item.smin + sz[j] * span;
                         Draw.color(c.r, c.g, c.b, (item.amin + al[j] * (item.amax - item.amin)) * op);
-                        Draw.rect(reg, x, y, s, s);
+                        Draw.rect(reg, x, y, s, s, item.rot[j]);
                     }
-                    drawnCount++;
                 }
             }
         }
@@ -331,92 +303,13 @@ function drawAll(r) {
                 drawSplashes(item, inten, op, left, right, bottom, top);
             } catch (es) {
                 splashFailed = true;
-                lastError = "splash: " + shortErr(es);
-                Log.err("[weather-optimizer] v" + VERSION + " " + lastError);
+                Log.err("[weather-optimizer] v" + VERSION + " splash: " + shortErr(es));
                 Draw.z(Layer.weather);
             }
         }
     }
 
     Draw.reset();
-}
-
-// Есть ли сейчас хоть одна погода из тех, которыми мы управляем
-function weatherActive() {
-    for (var i = 0; i < items.length; i++) {
-        if (items[i].weather.instance() != null) return true;
-    }
-    return false;
-}
-
-// Всплывашка раз в 5 секунд (только для тестов)
-function status(fps) {
-    if (!SHOW_STATUS) return;
-    try {
-        var txt = "Weather v" + VERSION + " | ";
-        if (mode == MODE_MOD) txt += "MOD " + Math.round(Q * 100) + "% (" + drawnCount + ")";
-        else txt += "VANILLA";
-        txt += " | FPS " + Math.round(fps);
-        if (lastError) txt += " | " + lastError;
-        Vars.ui.hudfrag.showToast(txt);
-    } catch (e) {}
-}
-
-// Решение раз в CHECK_EVERY секунд по среднему FPS за окно
-function decide(fps) {
-    var now = Time.millis() / 1000;
-    var low = fps < MIN_FPS;
-
-    if (mode == MODE_VANILLA) {
-        if (low) {
-            // Ваниль не тянет: включаем нашу погоду на полной плотности (она легче ванили)
-            if (triedVanilla) retryWait = Math.min(retryWait * 2, RETRY_MAX);
-            triedVanilla = false;
-            blockedUntil = now + retryWait;
-            Q = 1;
-            setMode(MODE_MOD);
-        } else {
-            // Ваниль держит FPS: так и остаёмся
-            triedVanilla = false;
-            retryWait = RETRY_START;
-        }
-    } else {
-        if (low) {
-            Q = Math.max(QMIN, Q * DOWN);
-        } else if (Q < 1) {
-            Q = Math.min(1, Q + UP);
-        } else if (now >= blockedUntil) {
-            // Качество на максимуме и FPS в норме: убираем нашу погоду, возвращаем родную
-            triedVanilla = true;
-            setMode(MODE_VANILLA);
-        }
-    }
-
-    status(fps);
-}
-
-// Считаем средний FPS по окну из CHECK_EVERY секунд
-function controller() {
-    var dt = Core.graphics.getDeltaTime();
-
-    // Прогрев после входа в мир: FPS не оцениваем
-    if (grace > 0) {
-        grace -= dt;
-        winT = 0;
-        winF = 0;
-        return;
-    }
-
-    if (dt > 0.5) return;  // долгие фризы (загрузка, свёрнутая игра) не считаем
-
-    winT += dt;
-    winF++;
-    if (winT < CHECK_EVERY) return;
-
-    var fps = winF / winT;
-    winT = 0;
-    winF = 0;
-    decide(fps);
 }
 
 Events.run(Trigger.draw, function() {
@@ -427,38 +320,9 @@ Events.run(Trigger.draw, function() {
     if (!r.drawWeather || r.weatherAlpha <= 0.0001) return;
     if (!Core.settings.getBool("showweather", true)) return;
 
-    var active = false;
     try {
-        active = weatherActive();
-    } catch (e0) {
-        fail("check", e0);
-        return;
-    }
-
-    // Нет погоды: окно измерения не копим
-    if (!active) {
-        winT = 0;
-        winF = 0;
-        return;
-    }
-
-    if (mode == MODE_MOD) {
-        try {
-            drawAll(r);
-        } catch (e) {
-            fail("draw", e);
-            return;
-        }
-    }
-
-    // Ошибка в управлении не должна отключать саму погоду
-    if (!ctlFailed) {
-        try {
-            controller();
-        } catch (e2) {
-            ctlFailed = true;
-            lastError = "controller: " + shortErr(e2);
-            Log.err("[weather-optimizer] v" + VERSION + " " + lastError);
-        }
+        drawAll(r);
+    } catch (e) {
+        fail("draw", e);
     }
 });
