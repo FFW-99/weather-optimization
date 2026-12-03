@@ -1,18 +1,19 @@
 // ============================================================
-//  Weather Optimization  v2.7
+//  Weather Optimization  v2.8
 //  Погода рисуется по тем же формулам, что в ванили (Weather.java):
 //  дождь, брызги, снег и бури с покачиванием, вращением и ветром.
 //  Оптимизация: считаем только то, что попадает в экран, и привязываем
 //  частицы к миру плитками (зум их не ускоряет). Родной рендер глушится.
-//  Сверено с исходниками Mindustry: Weather, RainWeather, ParticleWeather,
-//  Weathers, Renderer.
+//  Брызги идут тем же путём, что в ванили: Draw.draw(Layer.debris, ...).
+//  Сверено с исходниками Mindustry: Weather.java, RainWeather.java.
 // ============================================================
-var VERSION = "2.7";
+var VERSION = "2.8";
 
 // ---- Настройки ----
 var SPLASH = true;        // брызги от капель
 var SPLASH_LOOKUPS = 300; // максимум проверок пола под брызгами за кадр
 var MAX_ITER = 8000;      // предел проверок частиц за кадр (срабатывает только при очень сильном отдалении)
+var SHOW_STATUS = true;   // одна диагностическая всплывашка через 8 с после входа в мир (потом поставь false)
 
 var TILE = 512;           // размер плитки мира в юнитах
 var TABLE = 400;          // размер таблицы случайных чисел
@@ -41,6 +42,14 @@ for (var q = 0; q < TABLE; q++) {
 var items = [];
 var failed = false;
 var splashFailed = false;
+var splashErr = "";
+
+// ---- Диагностика ----
+var rainDrawn = 0;        // сколько капель нарисовано в последнем кадре
+var lastG = 0;            // сколько брызг на земле нарисовано в последнем кадре
+var lastW = 0;            // сколько всплесков на воде нарисовано в последнем кадре
+var diagStart = 0;
+var diagDone = false;
 
 function mod(v, m) {
     return ((v % m) + m) % m;
@@ -50,15 +59,26 @@ function shortErr(e) {
     return String(e).substring(0, 90);
 }
 
+function toast(text, sec) {
+    try {
+        Vars.ui.showInfoToast(text, sec);
+    } catch (x) {}
+}
+
 // Ошибка отрисовки: останавливаем нашу погоду и показываем текст ошибки.
 // Родную погоду не возвращаем: на телефоне она даёт около 4 FPS.
 function fail(where, e) {
     failed = true;
     var msg = where + ": " + shortErr(e);
     Log.err("[weather-optimizer] v" + VERSION + " " + msg);
-    try {
-        Vars.ui.showInfoToast("Weather mod v" + VERSION + " error, weather off: " + msg, 8);
-    } catch (x) {}
+    toast("Weather mod v" + VERSION + " error, weather off: " + msg, 8);
+}
+
+// Ошибка только в брызгах: дождь продолжает работать, но ошибку видно сразу
+function splashFail(e) {
+    splashFailed = true;
+    splashErr = shortErr(e);
+    Log.err("[weather-optimizer] v" + VERSION + " splash: " + splashErr);
 }
 
 // Поля Java-объектов в Rhino бывают обёрнуты: приводим к обычным значениям явно
@@ -67,6 +87,119 @@ function windOf(state) {
     if (typeof wv === "function") wv = state.windVector();
     return wv;
 }
+
+// Брызги, как drawSplashes в ванили. Вызывается игрой на слое debris (под юнитами).
+// Живут splashTimeScale тиков, потом прыгают на новое место.
+// На воде рисуется спрайт всплеска, на твёрдой земле две расходящиеся чёрточки.
+function drawSplashes(item) {
+    var left = item.sL, right = item.sR, bottom = item.sB, top = item.sT;
+    var inten = item.sI, op = item.sO;
+
+    var m = 8;
+    var tx0 = Math.floor((left - m) / TILE);
+    var tx1 = Math.floor((right + m) / TILE);
+    var ty0 = Math.floor((bottom - m) / TILE);
+    var ty1 = Math.floor((top + m) / TILE);
+    var tiles = (tx1 - tx0 + 1) * (ty1 - ty0 + 1);
+
+    // В ванили брызг вдвое меньше, чем капель
+    var ns = Math.ceil(TILE * TILE / item.density * inten * 0.5);
+    ns = Math.min(ns, TABLE, Math.floor(MAX_ITER / tiles));
+    if (ns <= 0) return;
+
+    var ts = Time.time / item.splashScale;
+    for (var i = 0; i < ns; i++) {
+        var tt = ts + ph[i];
+        var cyc = Math.floor(tt);
+        lf[i] = tt - cyc;
+        sxl[i] = mod(px[i] + cyc * 953, TILE);
+        syl[i] = mod(py[i] - cyc * 453, TILE);
+    }
+
+    var c = item.color;
+    var liquid = item.liquid;
+    var regs = item.weather.splashes;
+    var nreg = regs.length;
+    var lookups = SPLASH_LOOKUPS;
+    var g = 0, w = 0;
+
+    Lines.stroke(item.stroke);
+
+    for (var iy = ty0; iy <= ty1; iy++) {
+        var oy = iy * TILE;
+        for (var ix = tx0; ix <= tx1; ix++) {
+            var ox = ix * TILE;
+            for (var j = 0; j < ns; j++) {
+                var x = ox + sxl[j];
+                if (x < left - m || x > right + m) continue;
+                var y = oy + syl[j];
+                if (y < bottom - m || y > top + m) continue;
+
+                var life = lf[j];
+
+                // Метка почти невидима в начале и в конце жизни: не тратим на неё проверку пола
+                var ga = (1 - Math.abs(life - 0.5) * 2) * op;
+                if (life < 0.03 || life > 0.97) {
+                    if (ga < 0.03) continue;
+                }
+
+                if (lookups <= 0) {
+                    lastG = g;
+                    lastW = w;
+                    return;
+                }
+                lookups--;
+
+                var tile = Vars.world.tileWorld(x, y);
+                if (tile == null) continue;
+
+                var floor = tile.floor();
+
+                if (floor.liquidDrop == liquid) {
+                    // Вода: спрайт всплеска нужного кадра
+                    Draw.color(Tmp.c1.set(floor.mapColor).mul(1.5).a(op));
+                    Draw.rect(regs[Math.floor(life * (nreg - 1))], x, y);
+                    w++;
+                } else if (floor.liquidDrop == null && !floor.solid) {
+                    // Земля: две расходящиеся чёрточки под 45 и 135 градусов
+                    Draw.color(c.r, c.g, c.b, ga);
+                    var sp = 0.7071 * (1 + 5 * life);
+                    var ln = 3 * (1 - life);
+                    Lines.lineAngle(x + sp, y + sp, 45, ln);
+                    Lines.lineAngle(x - sp, y + sp, 135, ln);
+                    g++;
+                }
+            }
+        }
+    }
+
+    lastG = g;
+    lastW = w;
+}
+
+// Java-обёртка над функцией брызг, создаётся один раз на каждую погоду
+function makeSplashRunnable(item) {
+    var fn = function() {
+        if (splashFailed) return;
+        try {
+            drawSplashes(item);
+        } catch (e) {
+            splashFail(e);
+        }
+        Draw.reset();
+    };
+
+    try {
+        return new Packages.java.lang.Runnable({ run: fn });
+    } catch (e2) {
+        return fn;
+    }
+}
+
+Events.on(WorldLoadEvent, function() {
+    diagStart = 0;
+    diagDone = false;
+});
 
 Events.on(ClientLoadEvent, function() {
     var list = Vars.content.getBy(ContentType.weather);
@@ -101,6 +234,8 @@ Events.on(ClientLoadEvent, function() {
                 // Как в drawRain: Angles.angle(xspeed * scl2, -yspeed * scl)
                 item.ang.push(Angles.angle(item.xs * k2[i], -item.ys * k1[i]));
             }
+            item.sL = 0; item.sR = 0; item.sB = 0; item.sT = 0; item.sI = 0; item.sO = 0;
+            item.splashRun = makeSplashRunnable(item);
         } else {
             item.amin = w.minAlpha;
             item.amax = w.maxAlpha;
@@ -126,80 +261,6 @@ Events.on(ClientLoadEvent, function() {
     Log.info("[weather-optimizer] v" + VERSION + " loaded, weathers replaced: " + items.length);
 });
 
-// Брызги, как drawSplashes в ванили. Живут splashTimeScale тиков, потом прыгают на новое место.
-// На воде рисуется спрайт всплеска, на твёрдой земле две расходящиеся чёрточки.
-function drawSplashes(item, inten, op, left, right, bottom, top) {
-    var m = 8;
-    var tx0 = Math.floor((left - m) / TILE);
-    var tx1 = Math.floor((right + m) / TILE);
-    var ty0 = Math.floor((bottom - m) / TILE);
-    var ty1 = Math.floor((top + m) / TILE);
-    var tiles = (tx1 - tx0 + 1) * (ty1 - ty0 + 1);
-
-    // В ванили брызг вдвое меньше, чем капель
-    var ns = Math.ceil(TILE * TILE / item.density * inten * 0.5);
-    ns = Math.min(ns, TABLE, Math.floor(MAX_ITER / tiles));
-    if (ns <= 0) return;
-
-    var ts = Time.time / item.splashScale;
-    for (var i = 0; i < ns; i++) {
-        var tt = ts + ph[i];
-        var cyc = Math.floor(tt);
-        lf[i] = tt - cyc;
-        sxl[i] = mod(px[i] + cyc * 953, TILE);
-        syl[i] = mod(py[i] - cyc * 453, TILE);
-    }
-
-    var c = item.color;
-    var liquid = item.liquid;
-    var regs = item.weather.splashes;
-    var nreg = regs.length;
-    var lookups = SPLASH_LOOKUPS;
-
-    Draw.z(Layer.debris);
-    Lines.stroke(item.stroke);
-
-    for (var iy = ty0; iy <= ty1; iy++) {
-        var oy = iy * TILE;
-        for (var ix = tx0; ix <= tx1; ix++) {
-            var ox = ix * TILE;
-            for (var j = 0; j < ns; j++) {
-                var x = ox + sxl[j];
-                if (x < left - m || x > right + m) continue;
-                var y = oy + syl[j];
-                if (y < bottom - m || y > top + m) continue;
-
-                if (lookups <= 0) {
-                    Draw.z(Layer.weather);
-                    return;
-                }
-                lookups--;
-
-                var tile = Vars.world.tileWorld(x, y);
-                if (tile == null) continue;
-
-                var floor = tile.floor();
-                var life = lf[j];
-
-                if (floor.liquidDrop == liquid) {
-                    // Вода: спрайт всплеска нужного кадра
-                    Draw.color(Tmp.c1.set(floor.mapColor).mul(1.5).a(op));
-                    Draw.rect(regs[Math.floor(life * (nreg - 1))], x, y);
-                } else if (floor.liquidDrop == null && !floor.solid) {
-                    // Земля: две расходящиеся чёрточки
-                    Draw.color(c.r, c.g, c.b, (1 - Math.abs(life - 0.5) * 2) * op);
-                    var sp = 0.7071 * (1 + 5 * life);
-                    var ln = 3 * (1 - life);
-                    Lines.lineAngle(x + sp, y + sp, 45, ln);
-                    Lines.lineAngle(x - sp, y + sp, 135, ln);
-                }
-            }
-        }
-    }
-
-    Draw.z(Layer.weather);
-}
-
 function drawAll(r) {
     var cam = Core.camera;
     var left = cam.position.x - cam.width / 2;
@@ -208,7 +269,9 @@ function drawAll(r) {
     var top = bottom + cam.height;
     var t = Time.time;
     var wa = Number(r.weatherAlpha);
+    var drew = false;
 
+    rainDrawn = 0;
     Draw.z(Layer.weather);
 
     for (var k = 0; k < items.length; k++) {
@@ -231,6 +294,7 @@ function drawAll(r) {
         var n = Math.ceil(TILE * TILE / item.density * inten);
         n = Math.min(n, TABLE, Math.floor(MAX_ITER / tiles));
         if (n <= 0) continue;
+        drew = true;
 
         // Скорость: у дождя и обычных частиц своя, у бурь берётся из ветра
         var wx, wy;
@@ -288,6 +352,7 @@ function drawAll(r) {
                     if (item.rain) {
                         Draw.color(c.r, c.g, c.b, a * al[j]);
                         Lines.lineAngle(x, y, item.ang[j], (item.smin + sz[j] * span) / 2);
+                        rainDrawn++;
                     } else {
                         var s = item.smin + sz[j] * span;
                         Draw.color(c.r, c.g, c.b, (item.amin + al[j] * (item.amax - item.amin)) * op);
@@ -297,19 +362,37 @@ function drawAll(r) {
             }
         }
 
-        // Ошибка в брызгах отключает только брызги, а не всю погоду
+        // Брызги ставим в очередь на слой debris, как это делает ваниль
         if (item.rain && SPLASH && !splashFailed) {
+            item.sL = left; item.sR = right; item.sB = bottom; item.sT = top;
+            item.sI = inten; item.sO = op;
             try {
-                drawSplashes(item, inten, op, left, right, bottom, top);
+                Draw.draw(Layer.debris, item.splashRun);
             } catch (es) {
-                splashFailed = true;
-                Log.err("[weather-optimizer] v" + VERSION + " splash: " + shortErr(es));
-                Draw.z(Layer.weather);
+                splashFail(es);
             }
         }
     }
 
     Draw.reset();
+    return drew;
+}
+
+// Одна всплывашка через 8 секунд после входа в мир: сколько чего нарисовано. Ошибку показываем сразу.
+function diag(drew) {
+    if (!SHOW_STATUS || diagDone || !drew) return;
+
+    var now = Time.millis();
+    if (diagStart == 0) {
+        diagStart = now;
+        return;
+    }
+    if (splashErr == "" && now - diagStart < 8000) return;
+
+    diagDone = true;
+    var txt = "Weather v" + VERSION + " | rain " + rainDrawn + " | splash ground " + lastG + ", water " + lastW;
+    if (splashErr != "") txt += " | SPLASH ERROR: " + splashErr;
+    toast(txt, 8);
 }
 
 Events.run(Trigger.draw, function() {
@@ -321,7 +404,7 @@ Events.run(Trigger.draw, function() {
     if (!Core.settings.getBool("showweather", true)) return;
 
     try {
-        drawAll(r);
+        diag(drawAll(r));
     } catch (e) {
         fail("draw", e);
     }
