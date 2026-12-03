@@ -1,12 +1,13 @@
 // ============================================================
-//  Weather Optimization  v2.4
+//  Weather Optimization  v2.5
 //  - Погода привязана к миру плитками: зум не ускоряет частицы.
 //  - Автокачество по FPS (цель 60) с прогревом после входа в мир.
 //  - Брызги от падения капель, как в ванили (на земле и на воде).
-//  - Постоянный индикатор вверху экрана.
+//  - Постоянный индикатор вверху экрана, при ошибке показывает её текст.
+//  - Защита: при ошибке отрисовки мод возвращает родную погоду игры.
 //  Сверено с исходниками Mindustry: Weather, RainWeather, ParticleWeather, Renderer.
 // ============================================================
-var VERSION = "2.4";
+var VERSION = "2.5";
 
 // ---- Настройки ----
 var TARGET_FPS = 60;      // к чему стремимся
@@ -50,6 +51,8 @@ for (var q = 0; q < TABLE; q++) {
 var items = [];
 var failed = false;
 var ctlFailed = false;
+var splashFailed = false;
+var lastError = "";
 
 // ---- Состояние автокачества ----
 var Q = 1.0;              // текущее качество, 1 = плотность как в ванили
@@ -69,6 +72,34 @@ function mod(v, m) {
     return ((v % m) + m) % m;
 }
 
+function shortErr(e) {
+    return String(e).substring(0, 90);
+}
+
+// Любая ошибка отрисовки: возвращаем родную погоду игры, чтобы погода не пропадала совсем
+function fail(where, e) {
+    failed = true;
+    lastError = where + ": " + shortErr(e);
+    Log.err("[weather-optimizer] v" + VERSION + " " + lastError);
+
+    for (var i = 0; i < items.length; i++) {
+        try {
+            items[i].weather.density = items[i].density;
+        } catch (x) {}
+    }
+
+    try {
+        Vars.ui.showInfoToast("Weather mod error, vanilla weather restored: " + lastError, 8);
+    } catch (x2) {}
+}
+
+// Поля Java-объектов в Rhino бывают обёрнуты: приводим к обычным числам явно
+function windOf(state) {
+    var wv = state.windVector;
+    if (typeof wv === "function") wv = state.windVector();
+    return wv;
+}
+
 // При входе в мир FPS временно проседает из-за загрузки: не считаем это виной погоды
 Events.on(WorldLoadEvent, function() {
     grace = WARMUP;
@@ -79,11 +110,17 @@ Events.on(WorldLoadEvent, function() {
 });
 
 function statusText() {
-    var state;
-    if (Time.millis() - seenAt > 1500) state = "no weather";
-    else if (grace > 0) state = "warmup";
-    else state = drawnCount + " particles";
-    return "Weather v" + VERSION + " | " + Math.round(Q * 100) + "% | " + state + " | FPS " + Core.graphics.getFramesPerSecond();
+    try {
+        if (lastError) return "Weather v" + VERSION + " ERROR " + lastError;
+
+        var state;
+        if (Time.millis() - seenAt > 1500) state = "no weather";
+        else if (grace > 0) state = "warmup";
+        else state = drawnCount + " particles";
+        return "Weather v" + VERSION + " | " + Math.round(Q * 100) + "% | " + state + " | FPS " + Core.graphics.getFramesPerSecond();
+    } catch (e) {
+        return "Weather v" + VERSION;
+    }
 }
 
 function buildHud() {
@@ -233,7 +270,7 @@ function drawAll(r) {
     var bottom = cam.position.y - cam.height / 2;
     var top = bottom + cam.height;
     var t = Time.time;
-    var wa = r.weatherAlpha;
+    var wa = Number(r.weatherAlpha);
     var drew = false;
 
     drawnCount = 0;
@@ -244,9 +281,9 @@ function drawAll(r) {
         var state = item.weather.instance();
         if (state == null) continue;
 
-        var inten = state.intensity;
-        var op = state.opacity;
-        if (op <= 0.01) continue;
+        var inten = Number(state.intensity);
+        var op = Number(state.opacity);
+        if (!(op > 0.01) || !(inten > 0)) continue;
 
         var m = item.smax;  // запас на размер частицы
         var tx0 = Math.floor((left - m) / TILE);
@@ -268,8 +305,9 @@ function drawAll(r) {
             wy = -item.ys;
         } else if (item.wind) {
             var sp = item.baseSpeed * inten;
-            wx = state.windVector.x * sp;
-            wy = state.windVector.y * sp;
+            var wv = windOf(state);
+            wx = Number(wv.x) * sp;
+            wy = Number(wv.y) * sp;
         } else {
             wx = item.xs;
             wy = item.ys;
@@ -317,8 +355,16 @@ function drawAll(r) {
             }
         }
 
-        if (item.rain && SPLASH) {
-            drawSplashes(item, inten, op, left, right, bottom, top);
+        // Ошибка в брызгах отключает только брызги, а не всю погоду
+        if (item.rain && SPLASH && !splashFailed) {
+            try {
+                drawSplashes(item, inten, op, left, right, bottom, top);
+            } catch (es) {
+                splashFailed = true;
+                lastError = "splash: " + shortErr(es);
+                Log.err("[weather-optimizer] v" + VERSION + " " + lastError);
+                Draw.z(Layer.weather);
+            }
         }
     }
 
@@ -387,8 +433,7 @@ Events.run(Trigger.draw, function() {
     try {
         drew = drawAll(r);
     } catch (e) {
-        failed = true;
-        Log.err("[weather-optimizer] v" + VERSION + " error: " + e);
+        fail("draw", e);
         return;
     }
 
@@ -400,7 +445,8 @@ Events.run(Trigger.draw, function() {
             controller();
         } catch (e2) {
             ctlFailed = true;
-            Log.err("[weather-optimizer] v" + VERSION + " controller error: " + e2);
+            lastError = "controller: " + shortErr(e2);
+            Log.err("[weather-optimizer] v" + VERSION + " " + lastError);
         }
     }
 });
