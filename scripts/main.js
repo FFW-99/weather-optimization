@@ -1,5 +1,5 @@
 // ============================================================
-//  Weather Optimization  v2.8
+//  Weather Optimization  v2.9
 //  Погода рисуется по тем же формулам, что в ванили (Weather.java):
 //  дождь, брызги, снег и бури с покачиванием, вращением и ветром.
 //  Оптимизация: считаем только то, что попадает в экран, и привязываем
@@ -7,7 +7,7 @@
 //  Брызги идут тем же путём, что в ванили: Draw.draw(Layer.debris, ...).
 //  Сверено с исходниками Mindustry: Weather.java, RainWeather.java.
 // ============================================================
-var VERSION = "2.8";
+var VERSION = "2.9";
 
 // ---- Настройки ----
 var SPLASH = true;        // брызги от капель
@@ -49,7 +49,14 @@ var rainDrawn = 0;        // сколько капель нарисовано в
 var lastG = 0;            // сколько брызг на земле нарисовано в последнем кадре
 var lastW = 0;            // сколько всплесков на воде нарисовано в последнем кадре
 var diagStart = 0;
-var diagDone = false;
+var diagNext = 0;
+var diagCount = 0;
+var dbgQueued = 0;        // сколько раз брызги поставлены в очередь
+var dbgCalls = 0;         // сколько раз игра реально вызвала отрисовку брызг
+var dbgCand = 0;          // сколько меток дошло до проверки пола в последнем кадре
+var dbgNull = 0;          // из них без клетки под ними
+var dbgOth = 0;           // из них на полу, где брызги не рисуются
+var dbgName = "";         // что это за пол
 
 function mod(v, m) {
     return ((v % m) + m) % m;
@@ -92,6 +99,10 @@ function windOf(state) {
 // Живут splashTimeScale тиков, потом прыгают на новое место.
 // На воде рисуется спрайт всплеска, на твёрдой земле две расходящиеся чёрточки.
 function drawSplashes(item) {
+    dbgCalls++;
+    dbgCand = 0;
+    dbgNull = 0;
+    dbgOth = 0;
     var left = item.sL, right = item.sR, bottom = item.sB, top = item.sT;
     var inten = item.sI, op = item.sO;
 
@@ -149,9 +160,13 @@ function drawSplashes(item) {
                     return;
                 }
                 lookups--;
+                dbgCand++;
 
                 var tile = Vars.world.tileWorld(x, y);
-                if (tile == null) continue;
+                if (tile == null) {
+                    dbgNull++;
+                    continue;
+                }
 
                 var floor = tile.floor();
 
@@ -168,6 +183,9 @@ function drawSplashes(item) {
                     Lines.lineAngle(x + sp, y + sp, 45, ln);
                     Lines.lineAngle(x - sp, y + sp, 135, ln);
                     g++;
+                } else {
+                    dbgOth++;
+                    dbgName = String(floor.name) + " solid=" + floor.solid + " liq=" + (floor.liquidDrop == null ? "null" : "yes");
                 }
             }
         }
@@ -198,7 +216,8 @@ function makeSplashRunnable(item) {
 
 Events.on(WorldLoadEvent, function() {
     diagStart = 0;
-    diagDone = false;
+    diagNext = 0;
+    diagCount = 0;
 });
 
 Events.on(ClientLoadEvent, function() {
@@ -368,6 +387,7 @@ function drawAll(r) {
             item.sI = inten; item.sO = op;
             try {
                 Draw.draw(Layer.debris, item.splashRun);
+                dbgQueued++;
             } catch (es) {
                 splashFail(es);
             }
@@ -378,21 +398,27 @@ function drawAll(r) {
     return drew;
 }
 
-// Одна всплывашка через 8 секунд после входа в мир: сколько чего нарисовано. Ошибку показываем сразу.
+// Диагностика: через 8 секунд после входа в мир, потом ещё 3 раза каждые 8 секунд
 function diag(drew) {
-    if (!SHOW_STATUS || diagDone || !drew) return;
+    if (!SHOW_STATUS || diagCount >= 4 || !drew) return;
 
     var now = Time.millis();
     if (diagStart == 0) {
         diagStart = now;
+        diagNext = now + 8000;
         return;
     }
-    if (splashErr == "" && now - diagStart < 8000) return;
+    if (splashErr == "" && now < diagNext) return;
 
-    diagDone = true;
-    var txt = "Weather v" + VERSION + " | rain " + rainDrawn + " | splash ground " + lastG + ", water " + lastW;
+    diagCount++;
+    diagNext = now + 8000;
+    var txt = "Weather v" + VERSION + " | rain " + rainDrawn +
+        " | queued " + dbgQueued + " calls " + dbgCalls +
+        " | cand " + dbgCand + " null " + dbgNull + " other " + dbgOth +
+        " | ground " + lastG + " water " + lastW;
+    if (dbgName != "") txt += " | floor " + dbgName;
     if (splashErr != "") txt += " | SPLASH ERROR: " + splashErr;
-    toast(txt, 8);
+    toast(txt, 7);
 }
 
 Events.run(Trigger.draw, function() {
