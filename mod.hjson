@@ -2,6 +2,6 @@ name: "weather-optimizer"
 displayName: "[cyan]Weather [white]Optimization"
 author: "FFW"
 description: "[lightgray]RU: [white]Оптимизирует погодные эффекты для повышения FPS.\n[lightgray]EN: [white]Optimizes weather effects for better FPS."
-version: "0.7"
+version: "1.0"
 minGameVersion: 146
 hidden: true
