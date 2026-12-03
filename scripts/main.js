@@ -1,5 +1,5 @@
 // ============================================================
-//  Weather Optimization  v3.0
+//  Weather Optimization  v3.2
 //  Погода рисуется по тем же формулам, что в ванили (Weather.java):
 //  дождь, брызги, снег и бури с покачиванием, вращением и ветром.
 //  Оптимизация: считаем только то, что попадает в экран, и привязываем
@@ -7,7 +7,7 @@
 //  Брызги идут тем же путём, что в ванили: Draw.draw(Layer.debris, ...).
 //  Сверено с исходниками Mindustry: Weather.java, RainWeather.java.
 // ============================================================
-var VERSION = "3.0";
+var VERSION = "3.2";
 
 // ---- Настройки ----
 var SPLASH = true;        // брызги от капель
@@ -63,7 +63,11 @@ function mod(v, m) {
 }
 
 function shortErr(e) {
-    return String(e).substring(0, 90);
+    var t = String(e);
+    try {
+        if (e.lineNumber !== undefined) t += " (line " + e.lineNumber + ")";
+    } catch (x) {}
+    return t.substring(0, 220);
 }
 
 function toast(text, sec) {
@@ -79,6 +83,16 @@ function fail(where, e) {
     var msg = where + ": " + shortErr(e);
     Log.err("[weather-optimizer] v" + VERSION + " " + msg);
     toast("Weather mod v" + VERSION + " error, weather off: " + msg, 8);
+}
+
+// Мелкая ошибка в одной метке брызг: запоминаем текст, но брызги не отключаем
+var softCount = 0;
+function softErr(e) {
+    softCount++;
+    if (softCount == 1) {
+        splashErr = shortErr(e);
+        Log.err("[weather-optimizer] v" + VERSION + " splash (soft): " + splashErr);
+    }
 }
 
 // Ошибка только в брызгах: дождь продолжает работать, но ошибку видно сразу
@@ -162,31 +176,55 @@ function drawSplashes(item) {
                 lookups--;
                 dbgCand++;
 
-                var tile = Vars.world.tileWorld(x, y);
-                if (tile == null) {
-                    dbgNull++;
-                    continue;
+                // Каждая метка обрабатывается отдельно: ошибка в одной не отключает остальные
+                var kind = 0; // 0 ничего, 1 вода, 2 земля
+                var floor = null;
+                try {
+                    var tile = Vars.world.tileWorld(x, y);
+                    if (tile == null) {
+                        dbgNull++;
+                        continue;
+                    }
+                    floor = tile.floor();
+                    var ld = floor.liquidDrop;
+                    if (ld == liquid) {
+                        kind = 1;
+                    } else if (ld == null && !floor.solid) {
+                        kind = 2;
+                    } else {
+                        dbgOth++;
+                    }
+                } catch (e1) {
+                    // Не смогли прочитать пол: рисуем как обычную землю
+                    softErr(e1);
+                    kind = 2;
                 }
 
-                var floor = tile.floor();
-
-                if (floor.liquidDrop == liquid) {
+                if (kind == 1) {
                     // Вода: спрайт всплеска нужного кадра
-                    var wc = Tmp.c1.set(floor.mapColor).mul(1.5);
-                    Draw.color(wc.r, wc.g, wc.b, op);
-                    Draw.rect(regs[Math.floor(life * (nreg - 1))], x, y);
-                    w++;
-                } else if (floor.liquidDrop == null && !floor.solid) {
+                    try {
+                        var wc = Tmp.c1.set(floor.mapColor).mul(1.5);
+                        Draw.color(wc.r, wc.g, wc.b, op);
+                        Draw.rect(regs[Math.floor(life * (nreg - 1))], x, y);
+                        w++;
+                    } catch (e2) {
+                        softErr(e2);
+                        kind = 2;
+                    }
+                }
+
+                if (kind == 2) {
                     // Земля: две расходящиеся чёрточки под 45 и 135 градусов
-                    Draw.color(c.r, c.g, c.b, ga);
-                    var sp = 0.7071 * (1 + 5 * life);
-                    var ln = 3 * (1 - life);
-                    Lines.lineAngle(x + sp, y + sp, 45, ln);
-                    Lines.lineAngle(x - sp, y + sp, 135, ln);
-                    g++;
-                } else {
-                    dbgOth++;
-                    dbgName = String(floor.name) + " solid=" + floor.solid + " liq=" + (floor.liquidDrop == null ? "null" : "yes");
+                    try {
+                        Draw.color(c.r, c.g, c.b, ga);
+                        var sp = 0.7071 * (1 + 5 * life);
+                        var ln = 3 * (1 - life);
+                        Lines.lineAngle(x + sp, y + sp, 45, ln);
+                        Lines.lineAngle(x - sp, y + sp, 135, ln);
+                        g++;
+                    } catch (e3) {
+                        softErr(e3);
+                    }
                 }
             }
         }
@@ -402,6 +440,7 @@ function drawAll(r) {
 // Диагностика: через 8 секунд после входа в мир, потом ещё 3 раза каждые 8 секунд
 function diag(drew) {
     if (!SHOW_STATUS || diagCount >= 4 || !drew) return;
+    if (splashErr == "") return; // показываем окошко только если была ошибка
 
     var now = Time.millis();
     if (diagStart == 0) {
@@ -419,7 +458,16 @@ function diag(drew) {
         " | ground " + lastG + " water " + lastW;
     if (dbgName != "") txt += " | floor " + dbgName;
     if (splashErr != "") txt += " | SPLASH ERROR: " + splashErr;
-    toast(txt, 7);
+    // Окошко с кнопкой OK: не пропадает само, можно спокойно сфотографировать
+    if (diagCount == 1) {
+        try {
+            Vars.ui.showInfo(txt);
+        } catch (x) {
+            toast(txt, 10);
+        }
+    } else {
+        toast(txt, 7);
+    }
 }
 
 Events.run(Trigger.draw, function() {
