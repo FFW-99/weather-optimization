@@ -1,5 +1,5 @@
 // ============================================================
-//  Weather Optimization  v2.9
+//  Weather Optimization  v3.0
 //  Погода рисуется по тем же формулам, что в ванили (Weather.java):
 //  дождь, брызги, снег и бури с покачиванием, вращением и ветром.
 //  Оптимизация: считаем только то, что попадает в экран, и привязываем
@@ -7,7 +7,7 @@
 //  Брызги идут тем же путём, что в ванили: Draw.draw(Layer.debris, ...).
 //  Сверено с исходниками Mindustry: Weather.java, RainWeather.java.
 // ============================================================
-var VERSION = "2.9";
+var VERSION = "3.0";
 
 // ---- Настройки ----
 var SPLASH = true;        // брызги от капель
@@ -172,7 +172,8 @@ function drawSplashes(item) {
 
                 if (floor.liquidDrop == liquid) {
                     // Вода: спрайт всплеска нужного кадра
-                    Draw.color(Tmp.c1.set(floor.mapColor).mul(1.5).a(op));
+                    var wc = Tmp.c1.set(floor.mapColor).mul(1.5);
+                    Draw.color(wc.r, wc.g, wc.b, op);
                     Draw.rect(regs[Math.floor(life * (nreg - 1))], x, y);
                     w++;
                 } else if (floor.liquidDrop == null && !floor.solid) {
